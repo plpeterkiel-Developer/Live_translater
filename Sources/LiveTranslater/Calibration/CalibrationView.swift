@@ -94,8 +94,9 @@ final class CalibrationModel: ObservableObject {
         startPreview(windowID: windowID, localRect: localRect)
     }
 
-    func stopPreview() {
+    func stopPreview() async {
         previewTask?.cancel()
+        await previewTask?.value
         previewTask = nil
     }
 }

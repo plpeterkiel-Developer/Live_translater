@@ -18,6 +18,9 @@ final class StatusItemController {
     private let lastLineItem = NSMenuItem(title: "Last line: (none)", action: nil, keyEquivalent: "")
 
     private var calibratedTarget: CaptureTarget?
+    // Window-local, matching what CalibrationStore actually persists (see
+    // finishCalibration, which saves toLocalRect(...), not a screen rect).
+    private var savedLocalCalibrationRect: CGRect?
 
     init(pipeline: PipelineController) {
         self.pipeline = pipeline
@@ -61,11 +64,10 @@ final class StatusItemController {
             }
             .store(in: &cancellables)
 
-        if let savedRect = CalibrationStore.loadRect() {
-            // Pre-fill calibration UI with the last-used rectangle; user
-            // still confirms via live preview before Start becomes usable.
-            _ = savedRect
-        }
+        // Pre-fill calibration with the last-used rectangle; user still
+        // confirms via live preview before Start becomes usable, so no
+        // validation against the current target window is needed here.
+        savedLocalCalibrationRect = CalibrationStore.loadRect()
     }
 
     private func updateToggleTitle(for state: PipelineController.RunState) {
@@ -83,21 +85,35 @@ final class StatusItemController {
         Task {
             do {
                 let windows = try await WindowPicker.listCandidateWindows()
-                guard let window = windows.first else { return }
+                guard let window = self.chooseWindow(from: windows) else { return }
                 self.pendingWindow = window
 
-                let screenRect = CGRect(
-                    x: window.frame.minX + window.frame.width * 0.15,
-                    y: window.frame.minY + window.frame.height * 0.75,
-                    width: window.frame.width * 0.7,
-                    height: window.frame.height * 0.15
-                )
+                let screenRect: CGRect
+                if let savedLocalRect = self.savedLocalCalibrationRect {
+                    // Saved as window-local (see finishCalibration), so
+                    // reconstruct the screen rect against *this* window's
+                    // current frame — correct even if the window has moved
+                    // since the last calibration.
+                    screenRect = CGRect(
+                        x: window.frame.minX + savedLocalRect.minX,
+                        y: window.frame.minY + savedLocalRect.minY,
+                        width: savedLocalRect.width,
+                        height: savedLocalRect.height
+                    )
+                } else {
+                    screenRect = CGRect(
+                        x: window.frame.minX + window.frame.width * 0.15,
+                        y: window.frame.minY + window.frame.height * 0.75,
+                        width: window.frame.width * 0.7,
+                        height: window.frame.height * 0.15
+                    )
+                }
 
                 let model = CalibrationModel(initialFrame: screenRect)
                 self.calibrationModel = model
 
                 let overlay = CalibrationOverlayWindow(initialScreenRect: screenRect)
-                overlay.attach(model: model)
+                overlay.attach(model: model, targetWindowFrame: window.frame)
                 overlay.makeKeyAndOrderFront(nil)
                 self.calibrationWindow = overlay
 
@@ -112,21 +128,61 @@ final class StatusItemController {
         }
     }
 
+    /// With more than one candidate, `windows.first` can silently pick the
+    /// wrong browser window/tab (see README "Known risks," item 4) — let the
+    /// user disambiguate instead of guessing.
+    private func chooseWindow(from windows: [SCWindow]) -> SCWindow? {
+        guard windows.count > 1 else { return windows.first }
+
+        let alert = NSAlert()
+        alert.messageText = "Choose the window to calibrate"
+        alert.informativeText = "Multiple windows were found. Select the one showing the Danish subtitles."
+
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        for window in windows {
+            let appName = window.owningApplication?.applicationName ?? window.owningApplication?.bundleIdentifier ?? "Unknown"
+            let title = (window.title?.isEmpty == false) ? window.title! : "(untitled)"
+            popup.addItem(withTitle: "\(appName) — \(title)")
+        }
+        alert.accessoryView = popup
+
+        alert.addButton(withTitle: "Calibrate")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return windows[popup.indexOfSelectedItem]
+    }
+
     @objc private func finishCalibration() {
         guard let window = pendingWindow, let model = calibrationModel else { return }
         let localRect = toLocalRect(model.frame, windowFrame: window.frame)
 
         calibratedTarget = CaptureTarget(windowID: window.windowID, localRect: localRect)
+        savedLocalCalibrationRect = localRect
         CalibrationStore.save(rect: localRect, ownerBundleID: window.owningApplication?.bundleIdentifier)
 
-        model.stopPreview()
-        calibrationWindow?.close()
-        calibrationWindow = nil
-        calibrationModel = nil
+        // Guard against a second click re-entering this method while the
+        // preview task below is still winding down.
+        calibrateItem.isEnabled = false
 
-        toggleItem.isEnabled = true
-        calibrateItem.title = "Calibrate…"
-        calibrateItem.action = #selector(startCalibration)
+        // The preview task may be suspended mid-await inside an XPC capture
+        // call or Vision OCR that can't be preempted by cancellation, so it
+        // will resume and touch `model` regardless. We must not close the
+        // window or drop our references until that resumption has finished.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await model.stopPreview()
+
+            self.calibrationWindow?.detachFrameObservers()
+            self.calibrationWindow?.orderOut(nil)
+            self.calibrationWindow = nil
+            self.calibrationModel = nil
+
+            self.toggleItem.isEnabled = true
+            self.calibrateItem.title = "Calibrate…"
+            self.calibrateItem.action = #selector(self.startCalibration)
+            self.calibrateItem.isEnabled = true
+        }
     }
 
     private func toLocalRect(_ screenRect: CGRect, windowFrame: CGRect) -> CGRect {
@@ -142,9 +198,19 @@ final class StatusItemController {
         switch pipeline.runState {
         case .idle, .stalled:
             guard let target = calibratedTarget else { return }
-            pipeline.start(target: target)
+            toggleItem.isEnabled = false
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.pipeline.start(target: target)
+                self.toggleItem.isEnabled = true
+            }
         case .running:
-            pipeline.stop()
+            toggleItem.isEnabled = false
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.pipeline.stop()
+                self.toggleItem.isEnabled = true
+            }
         }
     }
 }

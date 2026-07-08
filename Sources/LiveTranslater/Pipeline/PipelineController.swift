@@ -30,8 +30,8 @@ final class PipelineController: ObservableObject {
         self.speechQueue = SpeechQueueController(engine: speechEngine)
     }
 
-    func start(target: CaptureTarget) {
-        stop()
+    func start(target: CaptureTarget) async {
+        await stop()
 
         let capturer = ScreenCapturer(target: target)
         self.capturer = capturer
@@ -47,8 +47,9 @@ final class PipelineController: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop() async {
         tickTask?.cancel()
+        await tickTask?.value
         tickTask = nil
         capturer = nil
         runState = .idle
