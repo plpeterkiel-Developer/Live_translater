@@ -12,9 +12,18 @@ struct CaptureTarget: Sendable {
     var localRect: CGRect
 }
 
-enum ScreenCapturerError: Error {
+enum ScreenCapturerError: Error, LocalizedError {
     case windowNotFound
     case captureFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .windowNotFound:
+            return "The calibrated window could not be found (it may have been closed or minimized)."
+        case .captureFailed(let message):
+            return "Capture failed: \(message)"
+        }
+    }
 }
 
 /// Periodically captures a cropped still image of the calibrated subtitle
@@ -35,8 +44,14 @@ actor ScreenCapturer {
         self.cachedWindow = nil
     }
 
-    /// Captures the calibrated rectangle, cropped at source so only the
-    /// small subtitle region is ever rendered, never the full window/screen.
+    /// Captures the calibrated rectangle. Crops in software after capturing
+    /// the full window rather than using SCStreamConfiguration.sourceRect —
+    /// empirically, sourceRect combined with a small output width/height
+    /// produced a solid-black result even though the same rect correctly
+    /// selects the subtitle text when applied to a full-window capture
+    /// (verified directly against saved capture output during diagnosis).
+    /// Likely cause: sourceRect being applied after downscaling to the tiny
+    /// output size rather than before, landing out of bounds.
     func captureCroppedImage() async throws -> CGImage {
         let window = try await resolveWindow()
 
@@ -44,16 +59,13 @@ actor ScreenCapturer {
 
         let config = SCStreamConfiguration()
         config.showsCursor = false
-        config.sourceRect = target.localRect
-        // Scale the output to the rect's own point size (x1). Vision doesn't
-        // need Retina-scale input for short subtitle lines, and keeping the
-        // output small keeps every tick cheap.
-        config.width = max(1, Int(target.localRect.width))
-        config.height = max(1, Int(target.localRect.height))
+        config.width = max(1, Int(window.frame.width))
+        config.height = max(1, Int(window.frame.height))
         config.captureResolution = .best
 
+        let fullImage: CGImage
         do {
-            return try await SCScreenshotManager.captureImage(
+            fullImage = try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: config
             )
@@ -63,6 +75,11 @@ actor ScreenCapturer {
             // retry or prompt for recalibration.
             throw ScreenCapturerError.captureFailed(error.localizedDescription)
         }
+
+        guard let cropped = fullImage.cropping(to: target.localRect) else {
+            throw ScreenCapturerError.captureFailed("Failed to crop captured image to the calibrated rect")
+        }
+        return cropped
     }
 
     private func resolveWindow() async throws -> SCWindow {

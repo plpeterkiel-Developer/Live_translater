@@ -12,7 +12,7 @@ import Foundation
 ///  - A `.cleared` event never interrupts in-flight speech - narration is
 ///    allowed to finish a sentence even after the caption fades.
 actor SpeechQueueController {
-    private let engine: SpeechEngine
+    private var engine: SpeechEngine
     private let maxLagSeconds: TimeInterval
 
     private var queuedText: String?

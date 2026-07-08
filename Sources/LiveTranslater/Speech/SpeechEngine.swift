@@ -42,7 +42,12 @@ final class AVSpeechEngine: NSObject, SpeechEngine, @unchecked Sendable {
     func speak(_ text: String) async {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = voice
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        // Slightly slower and higher-pitched than default for a gentler,
+        // more child-suited read. Doesn't fix a Compact-tier voice's
+        // inherently robotic texture — only a higher-quality installed
+        // voice does that (see README's Enhanced-voice note).
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.92
+        utterance.pitchMultiplier = 1.1
         synthesizer.speak(utterance)
     }
 
